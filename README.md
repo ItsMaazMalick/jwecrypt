@@ -3,7 +3,7 @@
 Encrypted session tokens (JWE, RFC 7516), built as a drop-in replacement for `jsonwebtoken` when you need the payload to actually be confidential — plus first-class support for revoking a single session or every session for a user instantly, without a database wipe or a token blocklist that grows forever.
 
 ```ts
-import { createTokenService, generateMasterKey, InMemoryStore } from "jwecrypt";
+import { createTokenService, generateMasterKey, InMemoryStore } from "@itsmaazmalick/jwecrypt";
 
 const tokens = createTokenService({
   masterKeys: { v1: process.env.MASTER_KEK! }, // generateMasterKey() to create one
@@ -52,7 +52,7 @@ This means "log out everywhere" is an O(1) write, not a fan-out delete across ev
 jwecrypt ships exactly one store: **`InMemoryStore`** — plain JS `Map`s, zero setup, works in any JS/TS runtime.
 
 ```ts
-import { InMemoryStore } from "jwecrypt";
+import { InMemoryStore } from "@itsmaazmalick/jwecrypt";
 
 const store = new InMemoryStore();
 ```
@@ -101,7 +101,7 @@ Every framework example below does the same three things: mint a CSRF token boun
 ### Express
 
 ```ts
-import { createCsrfProtection } from "jwecrypt";
+import { createCsrfProtection } from "@itsmaazmalick/jwecrypt";
 
 const csrf = createCsrfProtection({ secret: process.env.CSRF_SECRET! }); // separate from masterKeys
 
@@ -152,7 +152,7 @@ fastify.post(
 
 ```ts
 import { CanActivate, ExecutionContext, ForbiddenException, Injectable } from "@nestjs/common";
-import { createCsrfProtection } from "jwecrypt";
+import { createCsrfProtection } from "@itsmaazmalick/jwecrypt";
 
 @Injectable()
 export class CsrfGuard implements CanActivate {

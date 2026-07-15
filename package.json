@@ -1,6 +1,9 @@
 {
-  "name": "jwecrypt",
+  "name": "@itsmaazmalick/jwecrypt",
   "version": "0.1.0",
+  "publishConfig": {
+    "access": "public"
+  },
   "description": "Encrypted (JWE) session tokens with per-user key derivation, instant single-session revocation, and instant revoke-all-sessions for suspicious activity.",
   "type": "module",
   "engines": {
