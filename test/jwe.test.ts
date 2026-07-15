@@ -1,4 +1,3 @@
-import { CompactEncrypt } from "jose";
 import { describe, expect, it } from "vitest";
 
 import { TokenInvalidError } from "../src/core/errors.js";
@@ -53,10 +52,13 @@ describe("encryptJwe / decryptJwe", () => {
   });
 
   it("rejects tokens using a different key-management/content-encryption algorithm", async () => {
-    const cryptoKey = await crypto.subtle.importKey("raw", key, "AES-KW", false, ["wrapKey", "unwrapKey"]);
-    const token = await new CompactEncrypt(new TextEncoder().encode(JSON.stringify({ role: "admin" })))
-      .setProtectedHeader({ alg: "A256KW", enc: "A256GCM" })
-      .encrypt(cryptoKey);
+    // A well-formed 5-segment compact JWE claiming key-wrap ("A256KW")
+    // instead of direct encryption ("dir"), with a non-empty encrypted-key
+    // segment as a real A256KW token would have. decryptJwe must reject this
+    // on the algorithm/framing check, before ever touching AES-GCM.
+    const fakeHeader = Buffer.from(JSON.stringify({ alg: "A256KW", enc: "A256GCM" })).toString("base64url");
+    const fakeEncryptedKey = Buffer.from(new Uint8Array(32)).toString("base64url");
+    const token = [fakeHeader, fakeEncryptedKey, "AAAAAAAAAAAAAAAA", "AAAA", "AAAAAAAAAAAAAAAAAAAAAA"].join(".");
 
     await expect(decryptJwe(token, key)).rejects.toBeInstanceOf(TokenInvalidError);
   });

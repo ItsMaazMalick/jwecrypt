@@ -259,7 +259,7 @@ No library can honestly claim to be "100% secure" — security is a property of 
 
 **What's built in:**
 
-- Algorithm is pinned to `alg: "dir"` / `enc: "A256GCM"` and enforced both via `jose`'s allow-list options and an explicit header check — a token claiming any other algorithm is rejected outright (defends against algorithm-confusion attacks).
+- Algorithm is pinned to `alg: "dir"` / `enc: "A256GCM"` and enforced by an explicit header check before any cryptographic work happens — a token claiming any other algorithm, or carrying a non-empty encrypted-key segment, is rejected outright (defends against algorithm-confusion attacks).
 - Compression (`zip`) is never enabled and is explicitly rejected if present in a header, avoiding compression-oracle side channels.
 - Standard claims (`exp`/`iat`/`nbf`/`iss`/`aud`/`sub`) live inside the encrypted payload, not the plaintext header — only `uid` (user id), `kv` (key version), `kid` (master key id), and `jti` are visible on the wire, and all four are AEAD-authenticated (tampering with any of them invalidates the GCM tag).
 - Master keys and CSRF secrets shorter than 256 bits are rejected at construction time, with a clear error, instead of silently accepted or failing on a raw platform exception.
@@ -269,7 +269,8 @@ No library can honestly claim to be "100% secure" — security is a property of 
 - CSRF token comparison is constant-time; tokens are HMAC-signed and bound to a session id so one session's token can't be replayed against another. `verifyToken()` resolves to `false` rather than throwing for any invalid input, including a request that simply omits the CSRF header entirely — the single most common real-world case, and the one every framework example above relies on.
 - `InMemoryStore` writes nothing to disk, ever — zero risk of a revocation-state file leaking. Its `revoke()` actively prunes expired entries on every call (not just lazily when that exact `jti` is re-checked), so a long-running process with steady revocation traffic doesn't accumulate dead entries in memory without bound.
 - All internal errors during decryption collapse into one generic `TokenInvalidError` message — the specific reason a decrypt failed is never distinguishable from the outside, so there's no oracle for an attacker to probe.
-- Runtime baseline is Node ≥20 using `globalThis.crypto` directly (no `node:crypto` in the portable core), so the same code runs unmodified on Node, Deno, Bun, Cloudflare Workers, and Next.js edge middleware.
+- Runtime baseline is Node ≥20 using `globalThis.crypto` directly (no `node:crypto`, no `node:buffer`, no dependency of any kind in the portable core), so the same code runs unmodified on Node, Deno, Bun, Cloudflare Workers, and Next.js edge middleware.
+- Zero runtime dependencies. JWE framing (RFC 7516 compact serialization, base64url, AAD binding) is implemented directly against `globalThis.crypto.subtle`; every actual cryptographic primitive (AES-256-GCM, HKDF-SHA256, CSPRNG) is delegated to the platform's own audited WebCrypto implementation, not reimplemented — this removes an entire third-party dependency (and its transitive supply chain) from your trust boundary without touching how the crypto itself is done.
 
 **Stays your responsibility:**
 
@@ -277,7 +278,7 @@ No library can honestly claim to be "100% secure" — security is a property of 
 - Serve everything over HTTPS. None of the above matters if the token is sent in plaintext over the wire.
 - Store `MASTER_KEK` / `CSRF_SECRET` in a real secret manager or environment variable, never in source control (`.gitignore` already excludes `.env`).
 - Choose your token transport deliberately (Authorization header vs. cookie — see CSRF section) and rate-limit auth endpoints; jwecrypt verifies tokens, it doesn't throttle requests.
-- Keep dependencies current — run `npm audit` periodically. As of this writing, jwecrypt's only runtime dependency (`jose`) has no known vulnerabilities; some *dev-only* tooling in this repo (vitest's transitive `esbuild`) has advisories that affect a local dev server we don't run in this project's workflow, but you should still track them if you fork this setup.
+- jwecrypt has zero runtime dependencies, so there's no third-party JWE/crypto library in your supply chain to keep current. Some *dev-only* tooling in this repo (vitest's transitive `esbuild`) has advisories that affect a local dev server we don't run in this project's workflow, but you should still track them (`npm audit`) if you fork this setup.
 - If you write your own `KeyVersionStore`/`RevocationStore` adapter, run it against the shared contract tests (`test/stores/contract.ts`) and make sure `incrementKeyVersion` is genuinely atomic under your database — a lost update there silently weakens `revokeAllSessions`.
 
 ## Development

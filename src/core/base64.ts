@@ -18,3 +18,15 @@ export function base64Decode(value: string): Uint8Array {
   }
   return bytes;
 }
+
+// base64url (RFC 4648 §5) — unpadded, URL-safe alphabet. Used for JWE compact
+// serialization segments, which must not contain "+", "/", or "=".
+export function base64UrlEncode(bytes: Uint8Array): string {
+  return base64Encode(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export function base64UrlDecode(value: string): Uint8Array {
+  const padded = value.replace(/-/g, "+").replace(/_/g, "/");
+  const padLength = (4 - (padded.length % 4)) % 4;
+  return base64Decode(padded + "=".repeat(padLength));
+}

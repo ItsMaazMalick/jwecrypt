@@ -1,9 +1,17 @@
-import { decodeProtectedHeader } from "jose";
-
+import { base64UrlDecode } from "./base64.js";
 import { TokenInvalidError } from "./errors.js";
 
 export const EXPECTED_ALG = "dir" as const;
 export const EXPECTED_ENC = "A256GCM" as const;
+
+// Rejects oversized input before any decode/parse work runs. verify() is
+// typically called on every incoming request with fully attacker-controlled
+// input *before* any auth check — without a cap here, a multi-MB token would
+// force a full base64url-decode + JSON.parse per request, a cheap remote CPU/
+// memory-exhaustion DoS. 8 KiB comfortably covers any realistic session
+// token (a handful of claims); legitimate infra (CDNs, load balancers,
+// browsers) commonly caps single headers/cookies well below this anyway.
+const MAX_TOKEN_LENGTH = 8192;
 
 /**
  * The JWE protected header. It is authenticated (bound to the ciphertext via
@@ -24,7 +32,8 @@ export interface ProtectedHeader {
   kv: number;
   /** Unique id for this token/session, used for single-session revocation. */
   jti: string;
-  // jose's JWE header types require an index signature for extensibility.
+  // A JWE header is an open JSON object by design (RFC 7516 §4); the index
+  // signature reflects that, not any particular library's typing.
   [key: string]: unknown;
 }
 
@@ -35,19 +44,36 @@ export interface ProtectedHeader {
  * derivation + decryption.
  */
 export function peekHeader(token: string): ProtectedHeader {
-  let raw: ReturnType<typeof decodeProtectedHeader>;
+  if (typeof token !== "string" || token.length === 0 || token.length > MAX_TOKEN_LENGTH) {
+    throw new TokenInvalidError("Malformed token.");
+  }
+
+  // RFC 7516 §3.1 compact serialization: 5 dot-separated segments (the
+  // encrypted-key segment is empty for alg=dir).
+  const parts = token.split(".");
+  if (parts.length !== 5) {
+    throw new TokenInvalidError("Malformed token.");
+  }
+
+  let raw: Record<string, unknown>;
   try {
-    raw = decodeProtectedHeader(token);
+    const json = new TextDecoder().decode(base64UrlDecode(parts[0]!));
+    raw = JSON.parse(json) as Record<string, unknown>;
   } catch {
     throw new TokenInvalidError("Malformed token.");
   }
 
-  if (raw.alg !== EXPECTED_ALG || raw.enc !== EXPECTED_ENC) {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new TokenInvalidError("Malformed token.");
+  }
+
+  if (raw["alg"] !== EXPECTED_ALG || raw["enc"] !== EXPECTED_ENC) {
     throw new TokenInvalidError("Unexpected token algorithm.");
   }
-  if (raw.zip !== undefined) {
-    // jose does not implement JWE compression at all, but reject explicitly
-    // as defense-in-depth against compression-oracle attacks.
+  if (raw["zip"] !== undefined) {
+    // This implementation does not support JWE compression at all, but
+    // reject explicitly as defense-in-depth against compression-oracle
+    // attacks (e.g. CRIME/BREACH-style plaintext recovery).
     throw new TokenInvalidError("Compressed tokens are not supported.");
   }
   if (typeof raw.kid !== "string" || !raw.kid) {
