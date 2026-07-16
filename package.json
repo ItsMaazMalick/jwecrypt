@@ -45,7 +45,14 @@
     "session",
     "revocation",
     "auth",
-    "jose"
+    "jose",
+    "redis",
+    "edge",
+    "serverless",
+    "upstash",
+    "jwecrypt",
+    "jsonwebtoken",
+    "jsonwebencryption"
   ],
   "license": "MIT",
   "devDependencies": {

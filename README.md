@@ -36,6 +36,8 @@ A JWT's payload is base64url, not encrypted — anyone holding the token (or int
 | Next.js — Edge middleware / Edge runtime | Yes | WebCrypto-based core, no Node-specific APIs |
 | Deno, Bun, Cloudflare Workers | Yes | Same WebCrypto-based core everywhere |
 
+The same is true of persistence: `RedisRestStore` (see [Storage](#storage)) talks to Redis over plain `fetch`, so revocation state works identically in every row above too, including edge runtimes — no TCP Redis client (which edge runtimes structurally cannot support) required.
+
 **Vue, Angular, and Vite-bundled frontend code are a different category** — those run in the browser. jwecrypt never runs there, because the master key must never reach the browser. The frontend only ever *carries* the token (an `Authorization` header or a cookie); issuing and verifying always happens server-side. If your Vite app has an SSR/API backend, that Node-side code can use jwecrypt like any other backend — the frontend bundle itself never imports it.
 
 ## How revocation works
@@ -49,7 +51,11 @@ This means "log out everywhere" is an O(1) write, not a fan-out delete across ev
 
 ## Storage
 
-jwecrypt ships exactly one store: **`InMemoryStore`** — plain JS `Map`s, zero setup, works in any JS/TS runtime.
+jwecrypt ships two stores.
+
+### `InMemoryStore` — local dev / single-process only
+
+Plain JS `Map`s, zero setup, works in any JS/TS runtime.
 
 ```ts
 import { InMemoryStore } from "@itsmaazmalick/jwecrypt";
@@ -59,7 +65,43 @@ const store = new InMemoryStore();
 
 **The tradeoff, stated plainly:** state lives only in this process's memory. While that one process stays alive, revocation is fully correct — `revokeSession`/`revokeAllSessions` work exactly as designed, and `verify()` sees every revocation immediately. It is lost on every restart/redeploy/crash, and it is **not shared across multiple processes or instances** — revoking a session on one instance does nothing on another. On a serverless/edge platform (Vercel, Lambda, Cloudflare Workers, etc.), this limitation is sharper still: those platforms run many separate, ephemeral instances in parallel, each with its own `InMemoryStore`, so cross-instance revocation is unreliable there. Token issuance and verification themselves are unaffected (that part is stateless) — it's specifically revocation that needs a store every instance can see.
 
-This is fine for a single-process app, local development, or a prototype. If you need revocation to survive a restart, or to work correctly across more than one instance, implement the store interfaces yourself against whatever database you already run:
+Fine for a single-process app, local development, or a prototype. For anything running more than one instance — which includes essentially all serverless and edge deployments — use `RedisRestStore` instead.
+
+### `RedisRestStore` — production, edge, and serverless
+
+Backed by Redis, but spoken over **HTTP**, not a TCP connection. This is a deliberate choice, not an implementation shortcut: edge runtimes (Cloudflare Workers, Vercel Edge Middleware, etc.) have no raw TCP socket API at all, so a conventional Redis client (`ioredis`, `node-redis`) simply cannot run there, no matter how it's configured. HTTP is the one transport that works identically in Node, serverless functions, and edge runtimes — and since it rides on the platform's own `fetch`, this adds **zero npm dependencies**, matching the rest of jwecrypt.
+
+```ts
+import { createTokenService, RedisRestStore } from "@itsmaazmalick/jwecrypt";
+
+const store = new RedisRestStore({
+  url: process.env.REDIS_REST_URL!,     // e.g. https://xxx.upstash.io
+  token: process.env.REDIS_REST_TOKEN!,
+  // keyPrefix: "myapp:",               // default "jwecrypt:" — set this if the Redis instance is shared with other data
+  // requestTimeoutMs: 5000,            // default 5000 — caps how long a hung Redis can block a request
+});
+
+const tokens = createTokenService({
+  masterKeys: { v1: process.env.MASTER_KEK! },
+  currentMasterKeyId: "v1",
+  store,
+  sessionStore: store, // RedisRestStore also implements SessionStore
+  // In production, set this so verify() doesn't do a network round trip to
+  // Redis on every single request — see the tradeoff note below the API section.
+  keyVersionCacheTtlMs: 30_000,
+});
+```
+
+Works out of the box with:
+- **[Upstash Redis](https://upstash.com)** — the protocol this implements natively; pass its REST URL/token directly.
+- **[Vercel KV](https://vercel.com/docs/storage/vercel-kv)** — built on Upstash under the hood, same protocol.
+- **Your own Redis** (self-hosted, ElastiCache, Memorystore, ...) — put the open-source [Serverless Redis HTTP (SRH)](https://github.com/hiett/serverless-redis-http) proxy in front of it to get the same REST protocol without changing providers.
+
+Every command this store issues is atomic at the Redis level (`INCR`, or a single `SET ... EX`), or wrapped in Upstash's `/multi-exec` transaction when more than one key must change together (session record + its per-user index) — the same "no lost update" contract `InMemoryStore` gives you, just shared across every instance. See [Security notes](#security-notes) for how this store defends against command injection, TLS downgrade, and a hung backend.
+
+### Bring your own store
+
+Both stores implement the same interfaces — that's the real extension point if you run something else (Postgres, DynamoDB, a conventional TCP Redis client from a long-lived Node server, ...):
 
 ```ts
 interface KeyVersionStore {
@@ -73,7 +115,7 @@ interface RevocationStore {
 }
 ```
 
-Four methods total (see `src/stores/types.ts` for the exact contract each must honor — e.g. `incrementKeyVersion` must be atomic, or a lost update silently weakens `revokeAllSessions`). A `runStoreContractTests` helper (`test/stores/contract.ts`) codifies that contract — reuse it against your own adapter to confirm it's correct before trusting it in production.
+Four methods total (see `src/stores/types.ts` for the exact contract each must honor — e.g. `incrementKeyVersion` must be atomic, or a lost update silently weakens `revokeAllSessions`). A `runStoreContractTests` helper (`test/stores/contract.ts`) codifies that contract — both `InMemoryStore` and `RedisRestStore` are verified against it, and reusing it against your own adapter is the recommended way to confirm it's correct before trusting it in production.
 
 ## Key rotation
 
@@ -249,7 +291,8 @@ All thrown errors extend `TokenError` (`.code`), so you can branch generically o
 | `TokenNotYetValidError` | `nbf` is in the future | Reject |
 | `TokenRevokedError` (`.reason: "session" \| "all-sessions"`) | Explicitly revoked | Force logout; don't offer silent refresh |
 | `TokenInvalidError` | Malformed, tampered, unknown algorithm/master key | Reject, consider logging as a potential attack |
-| `ConfigurationError` | Bad `createTokenService()` config | Thrown synchronously at startup, not per-request |
+| `ConfigurationError` | Bad `createTokenService()` config, or a misconfigured `RedisRestStore` (e.g. non-HTTPS url) | Thrown synchronously at startup, not per-request |
+| `StoreError` | A store adapter (e.g. `RedisRestStore`) couldn't complete an operation — network failure, timeout, backend error | Treat as service-unavailable, *not* as an authentication failure; retry/alert per your own policy |
 
 `keyVersionCacheTtlMs` is a deliberate opt-in tradeoff: leaving it at `0` guarantees revocation takes effect on the very next `verify()` call anywhere; raising it trades some revocation latency for fewer store round trips under high QPS. Also note "instant" revocation is only as strongly consistent as your store's read path.
 
@@ -271,15 +314,23 @@ No library can honestly claim to be "100% secure" — security is a property of 
 - All internal errors during decryption collapse into one generic `TokenInvalidError` message — the specific reason a decrypt failed is never distinguishable from the outside, so there's no oracle for an attacker to probe.
 - Runtime baseline is Node ≥20 using `globalThis.crypto` directly (no `node:crypto`, no `node:buffer`, no dependency of any kind in the portable core), so the same code runs unmodified on Node, Deno, Bun, Cloudflare Workers, and Next.js edge middleware.
 - Zero runtime dependencies. JWE framing (RFC 7516 compact serialization, base64url, AAD binding) is implemented directly against `globalThis.crypto.subtle`; every actual cryptographic primitive (AES-256-GCM, HKDF-SHA256, CSPRNG) is delegated to the platform's own audited WebCrypto implementation, not reimplemented — this removes an entire third-party dependency (and its transitive supply chain) from your trust boundary without touching how the crypto itself is done.
+- `verify()` rejects any token over 8KB *before* doing any base64/JSON work on it — the very first thing checked, ahead of even splitting the string. Without this, an attacker could send a multi-megabyte fake token on every request and force real CPU/memory cost on your server before any cryptographic (or even structural) check has run — a cheap remote resource-exhaustion (DoS) primitive against an unauthenticated endpoint. 8KB is deliberately generous for any realistic session token.
+- `RedisRestStore` sends every command as a JSON array body (`["SET", "key", "value"]`), never interpolated into a URL path (`/set/key/value`). `userId`/`jti` are caller-supplied strings jwecrypt does not constrain the charset of; passed as discrete JSON array elements they reach Redis as opaque argument values no matter their content, which rules out command-injection via a crafted user id (there's no path-parsing step that could reinterpret part of a value as a different command or key). Covered by a dedicated test using userIds containing `/`, `:`, and quote characters.
+- `RedisRestStore` requires `https://` (plain `http://` is rejected unless the host is `localhost`/`127.0.0.1`/`::1`, for local dev only) — the alternative would send your bearer token and revocation/session data in cleartext, a credential-leak and MITM-tampering risk.
+- `RedisRestStore` aborts any request that doesn't complete within `requestTimeoutMs` (default 5s) instead of hanging indefinitely — an unreachable or slow Redis backend cannot silently turn every `issue()`/`verify()` call into a stalled request.
+- `RedisRestStore.recordSession`/`removeSession` write to two Redis keys (the session record and its per-user index) inside an atomic `multi-exec` transaction, not a plain pipeline — a partial failure can't leave the index and the session record disagreeing with each other.
+- Backend/store failures (network error, timeout, malformed response, a Redis command erroring) throw a distinct `StoreError`, never silently treated as "not revoked" or "valid" — a store outage fails a request, it does not fail a token open.
 
 **Stays your responsibility:**
 
-- **Know what `InMemoryStore` actually guarantees.** Revocation is fully correct while your process stays alive, and gone the instant it restarts or you run more than one instance — a redeploy silently un-revokes everything. If a compromised session must stay revoked across restarts, or your app runs more than one instance, that requires implementing a persistent store yourself; jwecrypt does not ship one.
+- **Know what `InMemoryStore` actually guarantees.** Revocation is fully correct while your process stays alive, and gone the instant it restarts or you run more than one instance — a redeploy silently un-revokes everything. If a compromised session must stay revoked across restarts, or your app runs more than one instance (this includes almost all serverless/edge deployments), use `RedisRestStore` or another persistent store — jwecrypt does not default to one.
+- **`RedisRestStore`'s `token` is a bearer credential** — anyone who has it can read and write your entire revocation/session state (including forging "not revoked" by deleting keys). Store it exactly like `MASTER_KEK`: a secret manager or environment variable, never in source control, never logged.
+- **Set `keyVersionCacheTtlMs` to a nonzero value in production when using a network-backed store like `RedisRestStore`.** At the default `0`, every single `verify()` call makes a Redis round trip — correct, but it means your request latency now includes a network hop, and a flood of requests (legitimate or not) becomes a proportional flood against Redis. Caching trades a bounded amount of revocation latency for both.
 - Serve everything over HTTPS. None of the above matters if the token is sent in plaintext over the wire.
 - Store `MASTER_KEK` / `CSRF_SECRET` in a real secret manager or environment variable, never in source control (`.gitignore` already excludes `.env`).
-- Choose your token transport deliberately (Authorization header vs. cookie — see CSRF section) and rate-limit auth endpoints; jwecrypt verifies tokens, it doesn't throttle requests.
-- jwecrypt has zero runtime dependencies, so there's no third-party JWE/crypto library in your supply chain to keep current. Some *dev-only* tooling in this repo (vitest's transitive `esbuild`) has advisories that affect a local dev server we don't run in this project's workflow, but you should still track them (`npm audit`) if you fork this setup.
-- If you write your own `KeyVersionStore`/`RevocationStore` adapter, run it against the shared contract tests (`test/stores/contract.ts`) and make sure `incrementKeyVersion` is genuinely atomic under your database — a lost update there silently weakens `revokeAllSessions`.
+- Choose your token transport deliberately (Authorization header vs. cookie — see CSRF section) and rate-limit auth endpoints; jwecrypt verifies tokens, it doesn't throttle requests. This matters more, not less, with a network-backed store — request-level rate limiting is what keeps a flood of `verify()` calls from becoming a flood against your Redis.
+- jwecrypt has zero runtime dependencies, so there's no third-party JWE/crypto/Redis-client library in your supply chain to keep current. Some *dev-only* tooling in this repo (vitest's transitive `esbuild`) has advisories that affect a local dev server we don't run in this project's workflow, but you should still track them (`npm audit`) if you fork this setup.
+- If you write your own store adapter, run it against the shared contract tests (`test/stores/contract.ts`) and make sure `incrementKeyVersion` is genuinely atomic under your database — a lost update there silently weakens `revokeAllSessions`.
 
 ## Development
 

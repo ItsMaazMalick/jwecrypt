@@ -51,3 +51,15 @@ export class TokenRevokedError extends TokenError {
 export class TokenInvalidError extends TokenError {
   readonly code = "TOKEN_INVALID";
 }
+
+/**
+ * A store adapter (e.g. RedisRestStore) failed to complete an operation —
+ * network failure, timeout, non-2xx response, or a backend-reported command
+ * error. Deliberately distinct from TokenInvalidError: this means "we
+ * couldn't determine whether the token is valid," not "the token is bad."
+ * Callers should generally treat this as a 5xx/service-unavailable
+ * condition, not as an authentication failure.
+ */
+export class StoreError extends TokenError {
+  readonly code = "STORE_ERROR";
+}

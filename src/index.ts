@@ -14,6 +14,7 @@ export type { CsrfConfig, CsrfProtection } from "./core/csrf.js";
 
 export {
   ConfigurationError,
+  StoreError,
   TokenError,
   TokenExpiredError,
   TokenInvalidError,
@@ -22,6 +23,8 @@ export {
 } from "./core/errors.js";
 
 export { InMemoryStore } from "./stores/memory.js";
+export { RedisRestStore } from "./stores/redis.js";
+export type { RedisRestStoreConfig } from "./stores/redis.js";
 export type { KeyVersionStore, RevocationStore, SessionMeta, SessionStore, TokenStore } from "./stores/types.js";
 
 // InMemoryStore is the only store this package ships. It works everywhere
